@@ -1,0 +1,6 @@
+@LeadHygieneApi_HostAddress = http://localhost:5002
+
+GET {{LeadHygieneApi_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
