@@ -1,4 +1,5 @@
-﻿using System.Collections.Concurrent;
+﻿using DnsClient;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -12,283 +13,785 @@ public class CsvHygieneService
 {
     private const int MaxRows = 200_000;
     private const int MaxUniqueDomains = 50_000;
+    private const int StaleAfterDays = 90;
+    private const int MaxDnsConcurrency = 20;
 
-    private readonly LookupClient _dnsClient;
+    private static readonly LookupClient _dnsClient =
+       new LookupClient(new LookupClientOptions
+       {
+           Timeout = TimeSpan.FromSeconds(4),
+           Retries = 2,
+           UseCache = true
+       });
 
+    // Basic email syntax validation.
     private static readonly Regex EmailRegex = new(
-        @"^[^@\s]+@(?!\.)([A-Za-z0-9\-]+\.)+[A-Za-z0-9\-]{2,}$",
+        @"^(?=.{1,254}$)(?!\.)(?!.*\.\.)[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{2,59})$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    private enum MxStatus { Valid, Invalid, Unknown }
+    // Common phone-number formats.
+    private static readonly Regex PhoneRegex = new(
+        @"^(?=.{5,25}$)(?=(?:\D*\d){5,})\+?\(?\d[\d\s().-]*\d\)?$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private enum MxStatus
+    {
+        Valid,
+        Invalid,
+        Unknown
+    }
+
+    // ISO dates first, then day-first dates.
+    // Ambiguous dates such as 03/04/2026 are interpreted as 3 April 2026.
+    private static readonly string[] SupportedDateFormats =
+    {
+        "yyyy-MM-dd",
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-ddTHH:mm:ssK",
+        "yyyy-MM-ddTHH:mm:ss.FFFFFFFK",
+        "d/M/yyyy",
+        "dd/MM/yyyy",
+        "d-M-yyyy",
+        "dd-MM-yyyy",
+        "d.M.yyyy",
+        "dd.MM.yyyy",
+        "dd MMM yyyy",
+        "d MMMM yyyy"
+    };
+
+    private const DateTimeStyles UtcStyles =
+        DateTimeStyles.AssumeUniversal |
+        DateTimeStyles.AdjustToUniversal;
 
     public CsvHygieneService()
     {
-        _dnsClient = new LookupClient(new LookupClientOptions
-        {
-            Timeout = TimeSpan.FromSeconds(3),
-            Retries = 1,
-            UseCache = true
-        });
+        //_dnsClient = new LookupClient(new LookupClientOptions
+        //{
+        //    Timeout = TimeSpan.FromSeconds(3),
+        //    Retries = 1,
+        //    UseCache = true
+        //});
     }
 
-    public async Task<CleanSummaryResponse> CleanCsvAsync(Stream csvStream, CancellationToken cancellationToken = default)
+    // =========================================================
+    // MAIN CSV PROCESSING
+    // =========================================================
+
+    public async Task<CleanSummaryResponse> CleanCsvAsync(
+        Stream csvStream,
+        CancellationToken cancellationToken = default)
     {
         var headers = new List<string>();
+
         var records = new List<Dictionary<string, string>>();
 
-        using (var parser = new TextFieldParser(csvStream, Encoding.UTF8, detectEncoding: true))
+        var extraFieldsPerRow = new List<string[]>();
+
+        int maxExtraColumns = 0;
+
+        // -----------------------------------------------------
+        // 1. READ CSV
+        // -----------------------------------------------------
+
+        using (var parser = new TextFieldParser(
+            csvStream,
+            Encoding.UTF8,
+            detectEncoding: true,
+            leaveOpen: true))
         {
             parser.TextFieldType = FieldType.Delimited;
             parser.SetDelimiters(",");
             parser.HasFieldsEnclosedInQuotes = true;
 
-            if (!parser.EndOfData)
+            if (parser.EndOfData)
             {
-                var headerFields = parser.ReadFields();
-                if (headerFields != null)
-                {
-                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    for (int i = 0; i < headerFields.Length; i++)
-                    {
-                        var h = headerFields[i].Trim();
-                        if (string.IsNullOrEmpty(h)) h = $"column_{i + 1}";
-                        var unique = h;
-                        int n = 2;
-                        while (!seen.Add(unique)) unique = $"{h}_{n++}";
-                        headers.Add(unique);
-                    }
-                }
+                throw new InvalidDataException(
+                    "The CSV file is empty.");
             }
 
+            var headerFields = parser.ReadFields();
+
+            if (headerFields == null || headerFields.Length == 0)
+            {
+                throw new InvalidDataException(
+                    "CSV header row is missing.");
+            }
+
+            var seenHeaders = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
+
+            // Read and normalize headers.
+            for (int i = 0; i < headerFields.Length; i++)
+            {
+                string header = headerFields[i].Trim();
+
+                if (string.IsNullOrWhiteSpace(header))
+                    header = $"column_{i + 1}";
+
+                // Preserve original audit-related columns.
+                if (header.Equals(
+                        "hygiene_status",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "status_reason",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    header = "original_" + header;
+                }
+
+                headers.Add(
+                    GetUniqueHeader(header, seenHeaders));
+            }
+
+            // Read data rows.
             while (!parser.EndOfData)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
                 var fields = parser.ReadFields();
-                if (fields == null) continue;
+
+                // Skip completely blank rows.
+                if (fields == null ||
+                    fields.All(string.IsNullOrWhiteSpace))
+                {
+                    continue;
+                }
 
                 if (records.Count >= MaxRows)
-                    throw new InvalidDataException($"CSV exceeds the maximum of {MaxRows} rows.");
+                {
+                    throw new InvalidDataException(
+                        $"CSV exceeds the maximum of {MaxRows} rows.");
+                }
 
-                var row = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var row = new Dictionary<string, string>(
+                    StringComparer.OrdinalIgnoreCase);
+
+                // Map existing columns.
                 for (int i = 0; i < headers.Count; i++)
-                    row[headers[i]] = i < fields.Length ? fields[i] : string.Empty;
+                {
+                    row[headers[i]] =
+                        i < fields.Length
+                            ? fields[i]
+                            : string.Empty;
+                }
+
+                // Preserve extra values.
+                string[] extraFields =
+                    fields.Length > headers.Count
+                        ? fields.Skip(headers.Count).ToArray()
+                        : Array.Empty<string>();
+
+                maxExtraColumns = Math.Max(
+                    maxExtraColumns,
+                    extraFields.Length);
 
                 records.Add(row);
+                extraFieldsPerRow.Add(extraFields);
             }
         }
+
+        // -----------------------------------------------------
+        // 2. EMPTY DATA CHECK
+        // -----------------------------------------------------
 
         if (records.Count == 0)
             return new CleanSummaryResponse();
 
-        // 1. Auto-detect key columns
-        var emailCol = FindColumn(headers, "email", "e-mail", "work_email");
-        var dateCol = FindColumn(headers, "verified_date", "last_verified", "updated_at", "date");
-        var websiteCol = FindColumn(headers, "website", "company_url", "domain", "url");
+        // -----------------------------------------------------
+        // 3. PRESERVE EXTRA CSV COLUMNS
+        // -----------------------------------------------------
 
-        // 2. Parallel DNS lookup for unique domains
-        var uniqueDomains = records
-            .Select(r => ExtractDomain(GetVal(r, emailCol).Trim()))
+        var usedHeaders = new HashSet<string>(
+            headers,
+            StringComparer.OrdinalIgnoreCase);
+
+        var extraColumnNames = new List<string>();
+
+        for (int i = 1; i <= maxExtraColumns; i++)
+        {
+            string name = GetUniqueHeader(
+                $"extra_column_{i}",
+                usedHeaders);
+
+            extraColumnNames.Add(name);
+            headers.Add(name);
+        }
+
+        for (int i = 0; i < records.Count; i++)
+        {
+            var row = records[i];
+
+            var extraFields = extraFieldsPerRow[i];
+
+            for (int j = 0; j < extraFields.Length; j++)
+            {
+                row[extraColumnNames[j]] = extraFields[j];
+            }
+        }
+
+        // -----------------------------------------------------
+        // 4. DETECT COLUMNS
+        // -----------------------------------------------------
+
+        string emailCol = FindColumn(
+            headers,
+            "email",
+            "email_1",
+            "e-mail",
+            "work_email",
+            "business_email",
+            "primary_email",
+            "contact_email",
+            "email_address",
+            "work_email_address");
+
+        if (string.IsNullOrWhiteSpace(emailCol))
+        {
+            throw new InvalidDataException(
+                "No email column found. Add a header such as 'email' or 'work_email'.");
+        }
+
+        string dateCol = FindColumn(
+            headers,
+            "verified_date",
+            "last_verified",
+            "date_verified",
+            "verified_on",
+            "updated_at",
+            "last_verification_date");
+
+        string websiteCol = FindColumn(
+            headers,
+            "website",
+            "website_1",
+            "company_website",
+            "company_url",
+            "domain",
+            "url");
+
+        // -----------------------------------------------------
+        // 5. GET UNIQUE DOMAINS
+        // -----------------------------------------------------
+
+        var allDomains = records
+            .Select(r => ExtractDomain(
+                GetVal(r, emailCol).Trim()))
             .Where(d => !string.IsNullOrWhiteSpace(d))
             .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        // Only first MaxUniqueDomains are checked.
+        // Remaining domains will be REVIEW, not CLEAN.
+        var uniqueDomains = allDomains
             .Take(MaxUniqueDomains)
             .ToList();
 
-        var mxCache = new ConcurrentDictionary<string, MxStatus>(StringComparer.OrdinalIgnoreCase);
+        var mxCache = new ConcurrentDictionary<string, MxStatus>(
+            StringComparer.OrdinalIgnoreCase);
+
+        // -----------------------------------------------------
+        // 6. PARALLEL DNS LOOKUPS
+        // -----------------------------------------------------
 
         await Parallel.ForEachAsync(
             uniqueDomains,
-            new ParallelOptions { MaxDegreeOfParallelism = 20, CancellationToken = cancellationToken },
+            new ParallelOptions
+            {
+                MaxDegreeOfParallelism = MaxDnsConcurrency,
+                CancellationToken = cancellationToken
+            },
             async (domain, ct) =>
             {
-                mxCache[domain] = await CheckDomainAsync(domain, ct);
+                mxCache[domain] =
+                    await CheckDomainAsync(domain, ct);
             });
 
-        // 3. Validate rows
-        var seenEmails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var reasonCounts = new Dictionary<string, int>();
-        int cleanCount = 0, flaggedCount = 0;
-        var now = DateTime.UtcNow;
+        // -----------------------------------------------------
+        // 7. VALIDATE ROWS
+        // -----------------------------------------------------
 
-        foreach (var row in records)
+        var seenEmails = new HashSet<string>(
+            StringComparer.OrdinalIgnoreCase);
+
+        var reasonCounts = new Dictionary<string, int>();
+
+        int cleanCount = 0;
+        int flaggedCount = 0;
+        int reviewCount = 0;
+        int unverifiedCount = 0;
+
+        DateTime today = DateTime.UtcNow.Date;
+
+        for (int idx = 0; idx < records.Count; idx++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var row = records[idx];
+
             var reasons = new List<string>();
+
+            bool mxUnverified = false;
+
             string email = GetVal(row, emailCol).Trim();
+
             string domain = ExtractDomain(email);
+
+            // Extra columns indicate a potentially shifted row.
+            if (extraFieldsPerRow[idx].Length > 0)
+            {
+                reasons.Add(
+                    "malformed: row has more columns than the header (data may be shifted)");
+            }
+
+            // -------------------------------------------------
+            // EMAIL CHECK
+            // -------------------------------------------------
 
             if (string.IsNullOrWhiteSpace(email))
             {
                 reasons.Add("empty: missing email");
             }
-            else if (!EmailRegex.IsMatch(email))
+            else if (email.Length > 254 ||
+                     !EmailRegex.IsMatch(email))
             {
                 reasons.Add("invalid: malformed email syntax");
             }
             else
             {
                 if (!seenEmails.Add(email))
-                    reasons.Add("duplicate: email already seen");
+                {
+                    reasons.Add(
+                        "duplicate: email already seen");
+                }
 
-                if (mxCache.TryGetValue(domain, out var status) && status == MxStatus.Invalid)
-                    reasons.Add("invalid: no active MX record");
+                var mxState = mxCache.TryGetValue(
+                    domain,
+                    out var state)
+                        ? state
+                        : MxStatus.Unknown;
+
+                if (mxState == MxStatus.Invalid)
+                {
+                    reasons.Add(
+                        "invalid: no active MX or fallback mail host detected");
+                }
+                else if (mxState == MxStatus.Unknown)
+                {
+                    mxUnverified = true;
+                }
             }
 
-            // Stale check (> 90 days), culture-independent
+            // -------------------------------------------------
+            // STALE DATE CHECK
+            // -------------------------------------------------
+
             string rawDate = GetVal(row, dateCol).Trim();
-            if (!string.IsNullOrWhiteSpace(rawDate) &&
-                DateTime.TryParse(rawDate, CultureInfo.InvariantCulture,
-                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsedDate))
+
+            if (!string.IsNullOrWhiteSpace(rawDate))
             {
-                if ((now - parsedDate).TotalDays > 90)
-                    reasons.Add("stale: verified > 90 days ago");
+                if (TryParseDate(rawDate, out DateTime parsedDate))
+                {
+                    if ((today - parsedDate.Date).TotalDays >
+                        StaleAfterDays)
+                    {
+                        reasons.Add(
+                            "stale: verified > 90 days ago");
+                    }
+                }
+                else
+                {
+                    reasons.Add(
+                        "invalid: unreadable verification date");
+                }
             }
 
-            // Website URL check
+            // -------------------------------------------------
+            // WEBSITE CHECK
+            // -------------------------------------------------
+
             string rawUrl = GetVal(row, websiteCol).Trim();
-            if (!string.IsNullOrWhiteSpace(rawUrl) && !IsValidWebsite(rawUrl))
-                reasons.Add("malformed: broken company URL");
 
-            bool isClean = reasons.Count == 0;
-            row["hygiene_status"] = isClean ? "CLEAN" : "FLAGGED";
-            row["status_reason"] = isClean ? "ok" : string.Join(" | ", reasons);
-
-            if (isClean)
+            if (!string.IsNullOrWhiteSpace(rawUrl) &&
+                !IsValidWebsite(rawUrl))
             {
-                cleanCount++;
+                reasons.Add(
+                    "malformed: broken company URL");
+            }
+
+            // -------------------------------------------------
+            // FINAL STATUS
+            // -------------------------------------------------
+
+            string status;
+
+            if (reasons.Count > 0)
+            {
+                status = "FLAGGED";
+                flaggedCount++;
+            }
+            else if (mxUnverified)
+            {
+                status = "REVIEW";
+                reviewCount++;
             }
             else
             {
-                flaggedCount++;
-                foreach (var r in reasons)
-                    reasonCounts[r] = reasonCounts.GetValueOrDefault(r, 0) + 1;
+                status = "CLEAN";
+                cleanCount++;
             }
+
+            // Count unverified rows independently.
+            if (mxUnverified)
+                unverifiedCount++;
+
+            // Add reasons to summary.
+            if (status == "FLAGGED")
+            {
+                foreach (string reason in reasons)
+                {
+                    reasonCounts[reason] =
+                        reasonCounts.GetValueOrDefault(reason) + 1;
+                }
+            }
+            else if (status == "REVIEW")
+            {
+                const string reviewReason =
+                    "review: MX verification inconclusive";
+
+                reasonCounts[reviewReason] =
+                    reasonCounts.GetValueOrDefault(reviewReason) + 1;
+            }
+
+            row["hygiene_status"] = status;
+
+            row["status_reason"] = status switch
+            {
+                "FLAGGED" => string.Join(" | ", reasons),
+                "REVIEW" => "MX verification inconclusive",
+                _ => "ok"
+            };
         }
 
-        // 4. Build cleaned CSV
-        if (!headers.Contains("hygiene_status", StringComparer.OrdinalIgnoreCase))
-            headers.Add("hygiene_status");
-        if (!headers.Contains("status_reason", StringComparer.OrdinalIgnoreCase))
-            headers.Add("status_reason");
+        // -----------------------------------------------------
+        // 8. BUILD AUDITED CSV
+        // -----------------------------------------------------
+
+        headers.Add("hygiene_status");
+        headers.Add("status_reason");
 
         var sb = new StringBuilder();
-        sb.AppendLine(string.Join(",", headers.Select(EscapeCsvField)));
+
+        sb.AppendLine(
+            string.Join(
+                ",",
+                headers.Select(EscapeCsvField)));
 
         foreach (var row in records)
         {
-            var line = headers.Select(h => EscapeCsvField(row.TryGetValue(h, out var val) ? val : string.Empty));
-            sb.AppendLine(string.Join(",", line));
+            var values = headers.Select(h =>
+                EscapeCsvField(
+                    row.TryGetValue(h, out var value)
+                        ? value
+                        : string.Empty));
+
+            sb.AppendLine(string.Join(",", values));
         }
 
-        string base64Csv = Convert.ToBase64String(Encoding.UTF8.GetBytes(sb.ToString()));
+        string base64Csv = Convert.ToBase64String(
+            Encoding.UTF8.GetBytes(sb.ToString()));
+
+        // -----------------------------------------------------
+        // 9. RETURN SUMMARY
+        // -----------------------------------------------------
 
         return new CleanSummaryResponse
         {
             TotalRows = records.Count,
             CleanRows = cleanCount,
             FlaggedRows = flaggedCount,
+            ReviewRows = reviewCount,
+            UnverifiedRows = unverifiedCount,
             BreakdownByReason = reasonCounts,
             CleanedCsvBase64 = base64Csv
         };
     }
 
-    private async Task<MxStatus> CheckDomainAsync(string domain, CancellationToken ct)
+    // =========================================================
+    // DNS VALIDATION
+    // =========================================================
+
+    private async Task<MxStatus> CheckDomainAsync(
+        string domain,
+        CancellationToken ct)
     {
         try
         {
-            var mx = await _dnsClient.QueryAsync(domain, QueryType.MX, cancellationToken: ct);
+            var mx = await _dnsClient.QueryAsync(
+                domain,
+                QueryType.MX,
+                cancellationToken: ct);
 
-            if (mx.HasError && mx.Header.ResponseCode == DnsHeaderResponseCode.NotExistentDomain)
-                return MxStatus.Invalid;
-
-            var mxRecords = mx.Answers.MxRecords().ToList();
-            if (mxRecords.Count > 0)
+            // NXDOMAIN means the domain does not exist.
+            // Other DNS errors are inconclusive.
+            if (mx.HasError)
             {
-                // Null MX (RFC 7505): "." means domain does not accept mail
-                bool allNull = mxRecords.All(m => m.Exchange.Value == "." || string.IsNullOrEmpty(m.Exchange.Value.TrimEnd('.')));
-                return allNull ? MxStatus.Invalid : MxStatus.Valid;
+                return mx.Header.ResponseCode ==
+                       DnsHeaderResponseCode.NotExistentDomain
+                    ? MxStatus.Invalid
+                    : MxStatus.Unknown;
             }
 
-            // RFC 5321 fallback: no MX -> try A/AAAA
-            var a = await _dnsClient.QueryAsync(domain, QueryType.A, cancellationToken: ct);
-            if (a.Answers.ARecords().Any()) return MxStatus.Valid;
+            var mxRecords = mx.Answers.MxRecords().ToList();
 
-            var aaaa = await _dnsClient.QueryAsync(domain, QueryType.AAAA, cancellationToken: ct);
-            if (aaaa.Answers.AaaaRecords().Any()) return MxStatus.Valid;
+            if (mxRecords.Count > 0)
+            {
+                // RFC 7505 Null MX.
+                bool allNull = mxRecords.All(m =>
+                    string.IsNullOrEmpty(m.Exchange.Value) ||
+                    m.Exchange.Value.TrimEnd('.').Length == 0);
 
+                return allNull
+                    ? MxStatus.Invalid
+                    : MxStatus.Valid;
+            }
+
+            // No MX records: RFC 5321 A/AAAA fallback.
+
+            var a = await _dnsClient.QueryAsync(
+                domain,
+                QueryType.A,
+                cancellationToken: ct);
+
+            if (a.HasError)
+            {
+                return a.Header.ResponseCode ==
+                       DnsHeaderResponseCode.NotExistentDomain
+                    ? MxStatus.Invalid
+                    : MxStatus.Unknown;
+            }
+
+            if (a.Answers.ARecords().Any())
+                return MxStatus.Valid;
+
+            var aaaa = await _dnsClient.QueryAsync(
+                domain,
+                QueryType.AAAA,
+                cancellationToken: ct);
+
+            if (aaaa.HasError)
+            {
+                return aaaa.Header.ResponseCode ==
+                       DnsHeaderResponseCode.NotExistentDomain
+                    ? MxStatus.Invalid
+                    : MxStatus.Unknown;
+            }
+
+            if (aaaa.Answers.AaaaRecords().Any())
+                return MxStatus.Valid;
+
+            // No MX, A or AAAA records detected.
             return MxStatus.Invalid;
         }
         catch (OperationCanceledException)
         {
             throw;
         }
-        catch (DnsResponseException)
-        {
-            // Timeout / transient DNS failure: don't punish the lead
-            return MxStatus.Unknown;
-        }
         catch
         {
+            // Network failure / timeout / unexpected DNS exception.
             return MxStatus.Unknown;
         }
     }
 
+    // =========================================================
+    // DATE PARSING
+    // =========================================================
+
+    private static bool TryParseDate(
+        string raw,
+        out DateTime date)
+    {
+        return DateTime.TryParseExact(
+            raw,
+            SupportedDateFormats,
+            CultureInfo.InvariantCulture,
+            UtcStyles,
+            out date);
+    }
+
+    // =========================================================
+    // WEBSITE VALIDATION
+    // =========================================================
+
     private static bool IsValidWebsite(string raw)
     {
-        var candidate = raw.Contains("://", StringComparison.Ordinal) ? raw : "https://" + raw;
-        if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri)) return false;
-        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return false;
-        var host = uri.Host;
-        return host.Contains('.') && !host.StartsWith('.') && !host.EndsWith('.') && !host.Contains("..");
+        string candidate = raw.Contains(
+            "://",
+            StringComparison.Ordinal)
+                ? raw
+                : "https://" + raw;
+
+        if (!Uri.TryCreate(
+            candidate,
+            UriKind.Absolute,
+            out var uri))
+        {
+            return false;
+        }
+
+        if (uri.Scheme != Uri.UriSchemeHttp &&
+            uri.Scheme != Uri.UriSchemeHttps)
+        {
+            return false;
+        }
+
+        string host = uri.Host;
+
+        return host.Contains('.') &&
+               !host.StartsWith('.') &&
+               !host.EndsWith('.') &&
+               !host.Contains("..");
     }
+
+    // =========================================================
+    // CSV FORMULA INJECTION PROTECTION
+    // =========================================================
 
     private static string EscapeCsvField(string field)
     {
         if (string.IsNullOrEmpty(field))
             return string.Empty;
 
-        // Mitigate CSV/formula injection when opened in Excel
-        if (field[0] is '=' or '+' or '-' or '@' or '\t' or '\r')
-            field = "'" + field;
+        string trimmed = field.TrimStart();
 
-        if (field.Contains(',') || field.Contains('"') || field.Contains('\n') || field.Contains('\r'))
+        char firstChar = trimmed.Length > 0
+            ? trimmed[0]
+            : '\0';
+
+        bool risky =
+            firstChar is '=' or '+' or '-' or '@' ||
+            field[0] is '\t' or '\r';
+
+        // Preserve normal numeric and phone values.
+        bool safeNumeric =
+            decimal.TryParse(
+                field.Trim(),
+                NumberStyles.Number,
+                CultureInfo.InvariantCulture,
+                out _);
+
+        bool safePhone =
+            PhoneRegex.IsMatch(field.Trim());
+
+        bool safeSignValue =
+            (firstChar == '+' || firstChar == '-') &&
+            (safeNumeric || safePhone);
+
+        if (risky && !safeSignValue)
+        {
+            field = "'" + field;
+        }
+
+        // CSV escaping.
+        if (field.Contains(',') ||
+            field.Contains('"') ||
+            field.Contains('\n') ||
+            field.Contains('\r'))
+        {
             return $"\"{field.Replace("\"", "\"\"")}\"";
+        }
 
         return field;
     }
 
-    private static string FindColumn(IEnumerable<string> headers, params string[] candidates)
+    // =========================================================
+    // COLUMN DETECTION
+    // =========================================================
+
+    private static string FindColumn(
+        IEnumerable<string> headers,
+        params string[] candidates)
     {
         var list = headers.ToList();
 
-        // 1. Exact match (in candidate priority order)
-        foreach (var c in candidates)
+        foreach (string candidate in candidates)
         {
-            var exact = list.FirstOrDefault(h => h.Trim().Equals(c, StringComparison.OrdinalIgnoreCase));
-            if (exact != null) return exact;
-        }
+            string normalizedCandidate =
+                NormalizeHeader(candidate);
 
-        // 2. Fallback: partial match
-        foreach (var c in candidates)
-        {
-            var partial = list.FirstOrDefault(h => h.Trim().Contains(c, StringComparison.OrdinalIgnoreCase));
-            if (partial != null) return partial;
+            var matches = list
+                .Where(h =>
+                    NormalizeHeader(h) == normalizedCandidate)
+                .ToList();
+
+            if (matches.Count > 1)
+            {
+                throw new InvalidDataException(
+                    $"Multiple columns match '{candidate}'. Please rename your CSV headers so the correct column is clear.");
+            }
+
+            if (matches.Count == 1)
+                return matches[0];
         }
 
         return string.Empty;
     }
 
-    private static string GetVal(Dictionary<string, string> row, string colName)
+    private static string NormalizeHeader(string header)
     {
-        if (string.IsNullOrEmpty(colName) || !row.TryGetValue(colName, out var val))
+        return new string(
+            header
+                .Where(char.IsLetterOrDigit)
+                .Select(char.ToLowerInvariant)
+                .ToArray());
+    }
+
+    // =========================================================
+    // HEADER HELPERS
+    // =========================================================
+
+    private static string GetUniqueHeader(
+        string header,
+        HashSet<string> seenHeaders)
+    {
+        string unique = header;
+
+        int suffix = 2;
+
+        while (!seenHeaders.Add(unique))
+        {
+            unique = $"{header}_{suffix++}";
+        }
+
+        return unique;
+    }
+
+    // =========================================================
+    // GENERAL HELPERS
+    // =========================================================
+
+    private static string GetVal(
+        Dictionary<string, string> row,
+        string colName)
+    {
+        if (string.IsNullOrEmpty(colName) ||
+            !row.TryGetValue(colName, out var value))
+        {
             return string.Empty;
-        return val ?? string.Empty;
+        }
+
+        return value ?? string.Empty;
     }
 
     private static string ExtractDomain(string email)
     {
         int atIndex = email.IndexOf('@');
-        return atIndex > 0 && atIndex < email.Length - 1
-            ? email[(atIndex + 1)..].Trim().ToLowerInvariant()
+
+        return atIndex > 0 &&
+               atIndex < email.Length - 1
+            ? email[(atIndex + 1)..]
+                .Trim()
+                .ToLowerInvariant()
             : string.Empty;
     }
 }
